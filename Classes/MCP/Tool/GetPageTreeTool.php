@@ -6,33 +6,41 @@ namespace Hn\McpServer\MCP\Tool;
 
 use Doctrine\DBAL\ParameterType;
 use Doctrine\DBAL\ArrayParameterType;
+use Hn\McpServer\DataStructure\TreeProcessor\TreeProcessorResultItemInterface;
+use Hn\McpServer\MCP\Tool\Record\AbstractRecordTool;
+use Hn\McpServer\Service\LanguageService;
+use Hn\McpServer\Service\PageTreeService;
+use Hn\McpServer\Service\SiteInformationService;
 use Mcp\Types\CallToolResult;
 use Mcp\Types\TextContent;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\Restriction\DeletedRestriction;
-use TYPO3\CMS\Core\Utility\GeneralUtility;
 use TYPO3\CMS\Core\Domain\Repository\PageRepository;
-use TYPO3\CMS\Core\Context\Context;
-use TYPO3\CMS\Core\Context\LanguageAspect;
-use Hn\McpServer\Service\SiteInformationService;
-use Hn\McpServer\Service\LanguageService;
-use Hn\McpServer\MCP\Tool\Record\AbstractRecordTool;
+use TYPO3\CMS\Core\Utility\GeneralUtility;
 
 /**
  * Tool for retrieving the TYPO3 page tree
  */
 class GetPageTreeTool extends AbstractRecordTool
 {
-    protected SiteInformationService $siteInformationService;
-    protected LanguageService $languageService;
+    private const DOKTYPE_LABELS_UNKNOWN = 'Unknown Type';
+    private const DOKTYPE_LABELS = [
+        PageRepository::DOKTYPE_DEFAULT => 'Page',
+        PageRepository::DOKTYPE_LINK => 'Link',
+        PageRepository::DOKTYPE_SHORTCUT => 'Shortcut',
+        PageRepository::DOKTYPE_BE_USER_SECTION => 'Backend Section',
+        PageRepository::DOKTYPE_MOUNTPOINT => 'Mount Point',
+        PageRepository::DOKTYPE_SPACER => 'Spacer',
+        PageRepository::DOKTYPE_SYSFOLDER => 'System Folder',
+    ];
 
     public function __construct(
-        SiteInformationService $siteInformationService,
-        LanguageService $languageService
+        private readonly SiteInformationService $siteInformationService,
+        private readonly LanguageService $languageService,
+        private readonly PageTreeService $pageTreeService,
+        private readonly ConnectionPool $connectionPool
     ) {
         parent::__construct();
-        $this->siteInformationService = $siteInformationService;
-        $this->languageService = $languageService;
     }
 
     /**
@@ -41,20 +49,20 @@ class GetPageTreeTool extends AbstractRecordTool
     public function getSchema(): array
     {
         $schema = [
-            'description' => 'Get the TYPO3 page tree structure as a readable text tree.Essential for understanding page hierarchy before creating new pages, finding pages by their position, and verifying parent-child relationships.',
+            'description' => 'Get the TYPO3 page tree structure as a readable text tree. Essential for understanding page hierarchy before creating new pages, finding pages by their position, and verifying parent-child relationships.',
             'inputSchema' => [
                 'type' => 'object',
                 'properties' => [
                     'startPage' => [
                         'type' => 'integer',
-                        'description' => 'The page ID to start from (0 for root)',
+                        'description' => 'The page ID to start from (0 for root, default: 0)',
                     ],
                     'depth' => [
                         'type' => 'integer',
-                        'description' => 'The depth of pages to retrieve (default: 3)',
+                        'description' => 'Maximum depth of pages to display (default: unlimited). Use to limit output size.',
                     ],
                 ],
-                'required' => ['startPage'],
+                'required' => [],
             ],
         ];
 
@@ -82,9 +90,8 @@ class GetPageTreeTool extends AbstractRecordTool
      */
     protected function doExecute(array $params): CallToolResult
     {
-        
         $startPage = (int)($params['startPage'] ?? 0);
-        $depth = (int)($params['depth'] ?? 3);
+        $depth = isset($params['depth']) ? (int)$params['depth'] : null;
         $languageUid = null;
 
         // Handle language parameter if provided
@@ -95,15 +102,28 @@ class GetPageTreeTool extends AbstractRecordTool
             }
         }
 
-        // Get page tree with the specified parameters
-        $pageTree = $this->getPageTree($startPage, $depth, $languageUid);
-        
-        // Collect all page UIDs from the tree
-        $pageUids = $this->collectPageUids($pageTree);
-        
+        // Get the page tree using the service
+        $tree = $this->pageTreeService->getPageTree();
+
+        // Determine starting points for rendering
+        if ($startPage === 0) {
+            // Start from root - get all root items in default language
+            $startItems = $this->pageTreeService->getRootItems(0);
+        } else {
+            // Start from specific page
+            $startItem = $this->pageTreeService->getPageItem($startPage);
+            if ($startItem === null) {
+                throw new \InvalidArgumentException('Page not found: ' . $startPage);
+            }
+            $startItems = [$startItem];
+        }
+
+        // Collect all page UIDs that will be rendered (respecting depth)
+        $pageUids = $this->pageTreeService->collectPageUidsFromItems($startItems, $depth);
+
         // Get record counts for all pages
         $recordCounts = $this->getRecordCounts($pageUids);
-        
+
         // Get plugin hints for all pages
         $pluginHints = [];
         foreach ($pageUids as $uid) {
@@ -112,155 +132,16 @@ class GetPageTreeTool extends AbstractRecordTool
                 $pluginHints[$uid] = $hint;
             }
         }
-        
+
         // Convert the page tree to a text-based tree with indentation
-        $textTree = $this->renderTextTree($pageTree, 0, $languageUid, $recordCounts, $pluginHints);
-        
+        $textTree = '';
+        foreach ($startItems as $item) {
+            $textTree .= $this->renderTextTree($item, 0, $depth, $languageUid, $recordCounts, $pluginHints);
+        }
+
         return new CallToolResult([new TextContent($textTree)]);
     }
 
-    /**
-     * Get the page tree
-     */
-    protected function getPageTree(int $startPage, int $depth, ?int $languageUid = null): array
-    {
-        // Get database connection for pages table
-        $queryBuilder = GeneralUtility::makeInstance(ConnectionPool::class)
-            ->getQueryBuilderForTable('pages');
-
-        // Only apply the DeletedRestriction to filter out deleted pages
-        $queryBuilder->getRestrictions()
-            ->removeAll()
-            ->add(GeneralUtility::makeInstance(DeletedRestriction::class));
-
-        // Build the query
-        $query = $queryBuilder->select('*')
-            ->from('pages');
-
-        // Filter by pid (parent ID) for the starting page
-        if ($startPage === 0) {
-            // Root level pages have pid=0
-            $query->where(
-                $queryBuilder->expr()->eq('pid', $queryBuilder->createNamedParameter(0, ParameterType::INTEGER)),
-                $queryBuilder->expr()->eq('sys_language_uid', $queryBuilder->createNamedParameter(0, ParameterType::INTEGER))
-            );
-        } else {
-            // Get subpages of the specified page
-            $query->where(
-                $queryBuilder->expr()->eq('pid', $queryBuilder->createNamedParameter($startPage, ParameterType::INTEGER)),
-                $queryBuilder->expr()->eq('sys_language_uid', $queryBuilder->createNamedParameter(0, ParameterType::INTEGER))
-            );
-        }
-
-        // Order by sorting
-        $query->orderBy('sorting');
-
-        // Execute the query
-        $pages = $query->executeQuery()->fetchAllAssociative();
-
-        // Set up context for language and visibility
-        $context = GeneralUtility::makeInstance(Context::class);
-
-        // Set up language aspect if needed
-        if ($languageUid !== null && $languageUid > 0) {
-            $languageAspect = new LanguageAspect(
-                $languageUid,
-                $languageUid,
-                LanguageAspect::OVERLAYS_MIXED,
-                [$languageUid]
-            );
-            $context->setAspect('language', $languageAspect);
-        }
-
-        // Create PageRepository with context
-        $pageRepository = GeneralUtility::makeInstance(PageRepository::class, $context);
-
-        // Process the result
-        $pageTree = [];
-        foreach ($pages as $page) {
-            $pageData = [
-                'uid' => (int)$page['uid'],
-                'pid' => (int)$page['pid'],
-                'title' => $page['title'],
-                'nav_title' => $page['nav_title'],
-                'hidden' => (bool)$page['hidden'],
-                'doktype' => (int)$page['doktype'],
-                'subpageCount' => 0,
-                'url' => $this->siteInformationService->generatePageUrl((int)$page['uid']),
-            ];
-
-            // Get language overlay if language specified
-            if ($languageUid !== null && $languageUid > 0) {
-                $overlaidPage = $pageRepository->getPageOverlay($page, $languageUid);
-
-                if ($overlaidPage !== $page) {
-                    // Apply overlay data
-                    $pageData['title'] = $overlaidPage['title'] ?: $pageData['title'];
-                    $pageData['nav_title'] = $overlaidPage['nav_title'] ?: $pageData['nav_title'];
-                    $pageData['hidden'] = (bool)$overlaidPage['hidden'];
-                    $pageData['_translated'] = true;
-                } else {
-                    $pageData['_translated'] = false;
-                }
-            }
-
-            // Check if there are subpages if depth > 1
-            if ($depth > 1) {
-                $subpages = $this->getPageTree((int)$page['uid'], $depth - 1, $languageUid);
-                $pageData['subpages'] = $subpages;
-                $pageData['subpageCount'] = count($subpages);
-            } else {
-                // We're at max depth, count the number of subpages
-                $pageData['subpageCount'] = $this->countSubpages((int)$page['uid']);
-            }
-
-            $pageTree[] = $pageData;
-        }
-
-        return $pageTree;
-    }
-    
-    /**
-     * Count the number of subpages for a page
-     */
-    protected function countSubpages(int $pageId): int
-    {
-        $queryBuilder = GeneralUtility::makeInstance(ConnectionPool::class)
-            ->getQueryBuilderForTable('pages');
-
-        $queryBuilder->getRestrictions()
-            ->removeAll()
-            ->add(GeneralUtility::makeInstance(DeletedRestriction::class));
-
-        $query = $queryBuilder->count('uid')
-            ->from('pages')
-            ->where(
-                $queryBuilder->expr()->eq('pid', $queryBuilder->createNamedParameter($pageId, ParameterType::INTEGER)),
-                $queryBuilder->expr()->eq('sys_language_uid', $queryBuilder->createNamedParameter(0, ParameterType::INTEGER))
-            );
-
-        return (int)$query->executeQuery()->fetchOne();
-    }
-    
-
-    /**
-     * Collect all page UIDs from the tree structure
-     */
-    protected function collectPageUids(array $pageTree): array
-    {
-        $uids = [];
-        
-        foreach ($pageTree as $page) {
-            $uids[] = $page['uid'];
-            
-            if (!empty($page['subpages'])) {
-                $uids = array_merge($uids, $this->collectPageUids($page['subpages']));
-            }
-        }
-        
-        return $uids;
-    }
-    
     /**
      * Get record counts for given page UIDs
      */
@@ -269,26 +150,25 @@ class GetPageTreeTool extends AbstractRecordTool
         if (empty($pageUids)) {
             return [];
         }
-        
+
         $recordCounts = [];
-        
+
         // Get accessible tables (exclude read-only system tables)
         $accessibleTables = $this->tableAccessService->getAccessibleTables(false);
-        
+
         foreach ($accessibleTables as $table => $accessInfo) {
             // Skip pages table itself
             if ($table === 'pages') {
                 continue;
             }
-            
-            $queryBuilder = GeneralUtility::makeInstance(ConnectionPool::class)
-                ->getQueryBuilderForTable($table);
-            
+
+            $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+
             // Only apply DeletedRestriction
             $queryBuilder->getRestrictions()
                 ->removeAll()
                 ->add(GeneralUtility::makeInstance(DeletedRestriction::class));
-            
+
             // Count records grouped by pid
             $counts = $queryBuilder
                 ->select('pid')
@@ -296,9 +176,9 @@ class GetPageTreeTool extends AbstractRecordTool
                 ->from($table)
                 ->where(
                     $queryBuilder->expr()->in(
-                        'pid', 
+                        'pid',
                         $queryBuilder->createNamedParameter(
-                            $pageUids, 
+                            $pageUids,
                             ArrayParameterType::INTEGER
                         )
                     )
@@ -306,20 +186,20 @@ class GetPageTreeTool extends AbstractRecordTool
                 ->groupBy('pid')
                 ->executeQuery()
                 ->fetchAllAssociative();
-            
+
             // Store counts
             foreach ($counts as $row) {
                 $pid = (int)$row['pid'];
                 $count = (int)$row['count'];
-                
+
                 if (!isset($recordCounts[$pid])) {
                     $recordCounts[$pid] = [];
                 }
-                
+
                 $recordCounts[$pid][$table] = $count;
             }
         }
-        
+
         return $recordCounts;
     }
 
@@ -329,15 +209,14 @@ class GetPageTreeTool extends AbstractRecordTool
     protected function getPluginStorageHints(int $pageId): string
     {
         $hints = '';
-        
+
         // Query for plugins on this page
-        $queryBuilder = GeneralUtility::makeInstance(ConnectionPool::class)
-            ->getQueryBuilderForTable('tt_content');
-        
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable('tt_content');
+
         $queryBuilder->getRestrictions()
             ->removeAll()
             ->add(GeneralUtility::makeInstance(DeletedRestriction::class));
-        
+
         $plugins = $queryBuilder
             ->select('*')
             ->from('tt_content')
@@ -347,7 +226,7 @@ class GetPageTreeTool extends AbstractRecordTool
             )
             ->executeQuery()
             ->fetchAllAssociative();
-        
+
         foreach ($plugins as $plugin) {
             // Check for news plugin with startingpoint configuration
             if (isset($plugin['list_type']) && $plugin['list_type'] === 'news_pi1' && !empty($plugin['pi_flexform'])) {
@@ -358,83 +237,83 @@ class GetPageTreeTool extends AbstractRecordTool
                 }
             }
         }
-        
-        // Debug: Remove debug for now
-        // The issue seems to be with the condition or regex
-        
+
         return $hints;
     }
 
-    /**
-     * Get human-readable doktype label
-     */
-    protected function getDoktypeLabel(int $doktype): string
-    {
-        return match ($doktype) {
-            PageRepository::DOKTYPE_DEFAULT => 'Page',
-            PageRepository::DOKTYPE_LINK => 'Link',
-            PageRepository::DOKTYPE_SHORTCUT => 'Shortcut',
-            PageRepository::DOKTYPE_BE_USER_SECTION => 'Backend Section',
-            PageRepository::DOKTYPE_MOUNTPOINT => 'Mount Point',
-            PageRepository::DOKTYPE_SPACER => 'Spacer',
-            PageRepository::DOKTYPE_SYSFOLDER => 'System Folder',
-            default => 'Unknown Type'
-        };
-    }
 
     /**
-     * Render the page tree as a text-based tree with indentation
+     * Render a tree item and its children as text
      */
-    protected function renderTextTree(array $pageTree, int $level = 0, ?int $languageUid = null, array $recordCounts = [], array $pluginHints = []): string
-    {
+    protected function renderTextTree(
+        TreeProcessorResultItemInterface $item,
+        int $level,
+        ?int $maxDepth,
+        ?int $languageUid,
+        array $recordCounts,
+        array $pluginHints
+    ): string {
         $result = '';
         $indent = str_repeat('  ', $level);
-        
-        foreach ($pageTree as $page) {
-            $title = $page['nav_title'] ?: $page['title'];
-            $hiddenMark = $page['hidden'] ? ' [HIDDEN]' : '';
-            $doktypeLabel = $this->getDoktypeLabel($page['doktype']);
-            
-            // Start building the line: [uid] Title [Type]
-            $result .= $indent . '- [' . $page['uid'] . '] ' . $title . ' [' . $doktypeLabel . ']' . $hiddenMark;
-            
-            // Add translation status if language specified
-            if ($languageUid !== null && $languageUid > 0) {
-                if (isset($page['_translated'])) {
-                    $result .= $page['_translated'] ? ' [TRANSLATED]' : ' [NOT TRANSLATED]';
-                }
-            }
+        $data = $item->getData();
 
-            // Add record counts if available
-            if (!empty($recordCounts[$page['uid']])) {
-                foreach ($recordCounts[$page['uid']] as $table => $count) {
-                    $result .= ' [' . $table . ': ' . $count . ']';
-                }
-            }
+        if (!is_array($data)) {
+            return $result;
+        }
 
-            // Add URL if available
-            if (!empty($page['url'])) {
-                $result .= ' - ' . $page['url'];
-            }
-            
-            // If the page has subpages but we've reached max depth, show the count
-            if (empty($page['subpages']) && $page['subpageCount'] > 0) {
-                $result .= ' (' . $page['subpageCount'] . ' subpages)';
-            }
-            
-            // Add plugin hints if available
-            if (!empty($pluginHints[$page['uid']])) {
-                $result .= $pluginHints[$page['uid']];
-            }
-            
-            $result .= PHP_EOL;
-            
-            if (!empty($page['subpages'])) {
-                $result .= $this->renderTextTree($page['subpages'], $level + 1, $languageUid, $recordCounts, $pluginHints);
+        $pageUid = $item->getPrimaryId();
+        $title = $data['nav_title'] ?: $data['title'];
+        $hidden = (bool)($data['hidden'] ?? false);
+        $doktype = (int)($data['doktype'] ?? PageRepository::DOKTYPE_DEFAULT);
+
+        $hiddenMark = $hidden ? ' [HIDDEN]' : '';
+        $doktypeLabel = self::DOKTYPE_LABELS[$doktype] ?? self::DOKTYPE_LABELS_UNKNOWN;
+
+        // Start building the line: [uid] Title [Type]
+        $result .= $indent . '- [' . $pageUid . '] ' . $title . ' [' . $doktypeLabel . ']' . $hiddenMark;
+
+        // Add translation status if language specified
+        if ($languageUid !== null && $languageUid > 0) {
+            $hasTranslation = $item->hasTranslation($languageUid);
+            $result .= $hasTranslation ? ' [TRANSLATED]' : ' [NOT TRANSLATED]';
+        }
+
+        // Add record counts if available
+        if (!empty($recordCounts[$pageUid])) {
+            foreach ($recordCounts[$pageUid] as $table => $count) {
+                $result .= ' [' . $table . ': ' . $count . ']';
             }
         }
-        
+
+        // Add URL if available
+        $url = $this->siteInformationService->generatePageUrl($pageUid);
+        if (!empty($url)) {
+            $result .= ' - ' . $url;
+        }
+
+        // Check if we have children but reached max depth
+        $children = iterator_to_array($item->getChildren());
+        $childCount = count($children);
+
+        if ($maxDepth !== null && $maxDepth <= 0 && $childCount > 0) {
+            $result .= ' (' . $childCount . ' subpages)';
+        }
+
+        // Add plugin hints if available
+        if (!empty($pluginHints[$pageUid])) {
+            $result .= $pluginHints[$pageUid];
+        }
+
+        $result .= PHP_EOL;
+
+        // Render children if within depth limit
+        if ($maxDepth === null || $maxDepth > 0) {
+            $nextDepth = $maxDepth !== null ? $maxDepth - 1 : null;
+            foreach ($children as $child) {
+                $result .= $this->renderTextTree($child, $level + 1, $nextDepth, $languageUid, $recordCounts, $pluginHints);
+            }
+        }
+
         return $result;
     }
-
 }

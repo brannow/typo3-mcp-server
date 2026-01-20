@@ -5,10 +5,7 @@ declare(strict_types=1);
 namespace Hn\McpServer\Tests\Functional\MCP\Tool;
 
 use Hn\McpServer\MCP\Tool\GetPageTreeTool;
-use Hn\McpServer\Service\SiteInformationService;
-use Hn\McpServer\Service\LanguageService;
 use Mcp\Types\TextContent;
-use TYPO3\CMS\Core\Utility\GeneralUtility;
 use TYPO3\TestingFramework\Core\Functional\FunctionalTestCase;
 
 class GetPageTreeToolPluginHintsTest extends FunctionalTestCase
@@ -40,9 +37,7 @@ class GetPageTreeToolPluginHintsTest extends FunctionalTestCase
      */
     public function testPluginStorageHints(): void
     {
-        $siteInformationService = GeneralUtility::makeInstance(SiteInformationService::class);
-        $languageService = GeneralUtility::makeInstance(LanguageService::class);
-        $tool = new GetPageTreeTool($siteInformationService, $languageService);
+        $tool = $this->get(GetPageTreeTool::class);
         
         // Get page tree including the page with news plugin
         $result = $tool->execute([
@@ -65,9 +60,7 @@ class GetPageTreeToolPluginHintsTest extends FunctionalTestCase
      */
     public function testEnhancedOutputComplete(): void
     {
-        $siteInformationService = GeneralUtility::makeInstance(SiteInformationService::class);
-        $languageService = GeneralUtility::makeInstance(LanguageService::class);
-        $tool = new GetPageTreeTool($siteInformationService, $languageService);
+        $tool = $this->get(GetPageTreeTool::class);
         
         // Get deeper tree to see storage folder and its contents
         $result = $tool->execute([
